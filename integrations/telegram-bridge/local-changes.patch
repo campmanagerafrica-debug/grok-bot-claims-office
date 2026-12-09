@@ -1,0 +1,276 @@
+diff --git a/src/bridge.js b/src/bridge.js
+index 020891a..7629b5a 100644
+--- a/src/bridge.js
++++ b/src/bridge.js
+@@ -199,9 +199,16 @@ export class Bridge {
+   }
+ 
+   isAuthorized(message) {
+-    return message?.chat?.type === "private"
+-      && this.allowedUserIds.has(message?.from?.id)
+-      && this.allowedChatIds.has(message?.chat?.id);
++    const chat = message?.chat;
++    const from = message?.from;
++    if (!chat?.id || !from?.id) return false;
++    if (chat.type === "private") {
++      return this.allowedUserIds.has(from.id) && this.allowedChatIds.has(chat.id);
++    }
++    if (chat.type === "group" || chat.type === "supergroup") {
++      return this.allowedChatIds.has(chat.id);
++    }
++    return false;
+   }
+ 
+   isAuthorizedCallback(callback) {
+@@ -324,7 +331,14 @@ export class Bridge {
+ 
+   async handleUpdate(update, options = {}) {
+     const message = update?.message;
+-    if (!this.isAuthorized(message)) return;
++    if (!this.isAuthorized(message)) {
++      const chat = message?.chat || update?.my_chat_member?.chat || {};
++      const from = message?.from || {};
++      console.log(
++        `dropped telegram type=${chat.type} id=${chat.id} title=${chat.title || ""} from=${from.id || ""}`,
++      );
++      return;
++    }
+     const chatId = message.chat.id;
+     const incomingAttachments = messageAttachments(message);
+     const messageText = typeof message.text === "string" ? message.text : message.caption;
+@@ -871,15 +885,22 @@ export class Bridge {
+           ? "Grok produced an update that Telegram cannot render safely. Open Grok Bot to view it."
+           : undefined;
+       const deliveryKey = `prompt:${agent.id}:${promptEntry.id}:${entry.id}`;
+-      const canDeliver = provenReply || this.isMirrorConfigured();
++      // Files/images sent mid-turn (before the final reply) belong to the Telegram chat that
++      // started this turn; progress text stays mirror-only.
++      const originAttachmentsOnly = !provenReply
++        && !this.isMirrorConfigured()
++        && context.origin === "telegram"
++        && this.allowedChatIds.has(context.chatId)
++        && (reply.attachments ?? []).length > 0;
++      const canDeliver = provenReply || this.isMirrorConfigured() || originAttachmentsOnly;
+       if (!alreadyDelivered && canDeliver) {
+         await this.deliverTelegramParts({
+           deliveryKey,
+-          chatId: provenReply ? context.chatId ?? this.mirrorChatId : this.mirrorChatId,
++          chatId: provenReply || originAttachmentsOnly ? context.chatId ?? this.mirrorChatId : this.mirrorChatId,
+           agentId: agent.id,
+-          text,
++          text: originAttachmentsOnly ? undefined : text,
+           attachments: reply.attachments,
+-          options: provenReply && context.replyToMessageId
++          options: (provenReply || originAttachmentsOnly) && context.replyToMessageId
+             ? { ...options, replyToMessageId: context.replyToMessageId }
+             : options,
+         });
+@@ -1050,7 +1071,18 @@ export class Bridge {
+         }
+         delete progress.nextTextChunk;
+       } else {
+-        const bytes = await this.grok.readAttachment(agentId, part.attachment.path, options);
++        let bytes;
++        try {
++          bytes = await this.grok.readAttachment(agentId, part.attachment.path, options);
++        } catch (error) {
++          if (!/^Grok (data )?attachment (could not be read|exceeds 20 MB|is empty)|^Grok returned an (unsupported data|invalid file) attachment/.test(error.message)) {
++            throw error;
++          }
++          console.error(`Skipping unreadable attachment for agent ${agentId}: ${error.message}`);
++          progress.nextPart = index + 1;
++          await this.state.setDeliveryProgress?.(deliveryKey, progress);
++          continue;
++        }
+         const attachmentOptions = Number.isSafeInteger(progress.rootMessageId)
+           ? { ...options, replyToMessageId: progress.rootMessageId }
+           : options;
+diff --git a/src/grok-client.js b/src/grok-client.js
+index 0e2dc20..495cb10 100644
+--- a/src/grok-client.js
++++ b/src/grok-client.js
+@@ -1,9 +1,16 @@
+ import { randomUUID } from "node:crypto";
+ import { setTimeout as sleep } from "node:timers/promises";
+ import { fileURLToPath } from "node:url";
++import { realpath, stat, readFile } from "node:fs/promises";
++import path from "node:path";
+ 
+ const HANDOFF_NOTICE = "Grok Bot needs an approval, secret, or rich interaction. Open Grok Bot on desktop to handle it safely.";
+ const OUTBOUND_ATTACHMENT_LIMIT = 20 * 1024 * 1024;
++const LOCAL_ATTACHMENT_ROOTS = ["/workspace", "/home/box"];
++
++function isUnderRoot(candidate, roots) {
++  return roots.some((root) => candidate === root || candidate.startsWith(`${root}/`));
++}
+ 
+ function unwrap(payload) {
+   return payload?.result ?? payload;
+@@ -23,6 +30,7 @@ export class GrokClient {
+     this.fetch = options.fetchImpl ?? fetch;
+     this.pollIntervalMs = options.pollIntervalMs ?? 1_000;
+     this.replyTimeoutMs = options.replyTimeoutMs ?? 10 * 60_000;
++    this.localAttachmentRoots = options.localAttachmentRoots ?? LOCAL_ATTACHMENT_ROOTS;
+   }
+ 
+   async command(method, args = {}, options = {}) {
+@@ -171,7 +179,11 @@ export class GrokClient {
+         length: Math.min(8 * 1024 * 1024, OUTBOUND_ATTACHMENT_LIMIT - offset),
+       }, options);
+       if (!chunk || typeof chunk.bytesBase64 !== "string" || !Number.isSafeInteger(chunk.totalSize)) {
+-        throw new Error("Grok attachment could not be read");
++        if (offset === 0) {
++          const local = await this.readLocalAttachment(gatewayPath);
++          if (local) return local;
++        }
++        throw new Error(`Grok attachment could not be read (gateway returned ${chunk === null ? "null" : typeof chunk}): ${gatewayPath}`);
+       }
+       totalSize = chunk.totalSize;
+       if (totalSize > OUTBOUND_ATTACHMENT_LIMIT) throw new Error("Grok attachment exceeds 20 MB");
+@@ -183,6 +195,27 @@ export class GrokClient {
+     return new Uint8Array(Buffer.concat(parts));
+   }
+ 
++  // Fallback for box files the gateway does not serve: only absolute paths that
++  // resolve (after symlinks) to a regular file under the allowed box roots, <= 20 MB.
++  async readLocalAttachment(filePath) {
++    if (typeof filePath !== "string" || !path.isAbsolute(filePath)) return undefined;
++    const roots = this.localAttachmentRoots;
++    if (!roots.length || !isUnderRoot(path.normalize(filePath), roots)) return undefined;
++    let resolved;
++    try {
++      resolved = await realpath(filePath);
++    } catch {
++      return undefined;
++    }
++    if (!isUnderRoot(resolved, roots)) return undefined;
++    const metadata = await stat(resolved);
++    if (!metadata.isFile() || metadata.size === 0) return undefined;
++    if (metadata.size > OUTBOUND_ATTACHMENT_LIMIT) throw new Error("Grok attachment exceeds 20 MB");
++    const bytes = await readFile(resolved);
++    if (bytes.byteLength === 0 || bytes.byteLength > OUTBOUND_ATTACHMENT_LIMIT) return undefined;
++    return new Uint8Array(bytes);
++  }
++
+   getMessageText(entry) {
+     const message = entry?.message;
+     if (entry?.kind !== "send-message" || message?.type !== "text") return HANDOFF_NOTICE;
+diff --git a/src/main.js b/src/main.js
+index 97ddd7d..a878342 100644
+--- a/src/main.js
++++ b/src/main.js
+@@ -73,7 +73,8 @@ function markProcessed(record) {
+ 
+ while (!stopping) {
+   try {
+-    const updates = await telegram.getUpdates(fetchOffset, 30, { signal: shutdown.signal });
++    const updates = await telegram.getUpdates(fetchOffset, 0, { signal: shutdown.signal });
++    if (!updates.length) await sleep(1_000, undefined, { signal: shutdown.signal });
+     for (const update of updates) {
+       const record = { offset: update.update_id + 1, processed: false };
+       pendingCommits.push(record);
+@@ -92,7 +93,7 @@ while (!stopping) {
+     if (stopping || error.name === "AbortError") break;
+     console.error("Bridge polling failed:", error.message);
+     consecutiveFailures += 1;
+-    const backoffMs = Math.min(1_000 * (2 ** (consecutiveFailures - 1)), 30_000);
++    const backoffMs = Math.min(1_000 * consecutiveFailures, 3_000);
+     try {
+       await sleep(backoffMs, undefined, { signal: shutdown.signal });
+     } catch (sleepError) {
+diff --git a/test/bridge.test.js b/test/bridge.test.js
+index 2c3d8bd..dfc01c9 100644
+--- a/test/bridge.test.js
++++ b/test/bridge.test.js
+@@ -119,7 +119,7 @@ test("silently ignores unauthorized users and chats", async () => {
+   const { bridge, sent } = makeHarness();
+   await bridge.handleUpdate(update("hello", { from: { id: 7 } }));
+   await bridge.handleUpdate(update("hello", { chat: { id: 7, type: "private" } }));
+-  await bridge.handleUpdate(update("hello", { chat: { id: 99, type: "group" } }));
++  await bridge.handleUpdate(update("hello", { chat: { id: 7, type: "group" } }));
+   assert.deepEqual(sent, []);
+ });
+ 
+@@ -394,3 +394,52 @@ test("maps a local permission approval to allow once", async () => {
+   } });
+   assert.deepEqual(resolved[0].slice(0, 4), ["chief", "entry", "request", true]);
+ });
++
++test("delivers mid-turn attachments to the originating Telegram chat without a mirror", async () => {
++  const sentText = [];
++  const sentFiles = [];
++  const contexts = new Map();
++  const bridge = Object.create(Bridge.prototype);
++  Object.assign(bridge, {
++    allowedChatIds: new Set([42]),
++    isMirrorConfigured: () => false,
++    grok: {
++      getReplyContent: GrokClient.prototype.getReplyContent,
++      readAttachment: async (_agentId, path) => {
++        if (path.includes("missing")) throw new Error("Grok attachment could not be read (gateway returned null): x");
++        return new Uint8Array([1]);
++      },
++    },
++    telegram: {
++      sendMessage: async (chatId, text) => { sentText.push({ chatId, text }); return { message_id: 1 }; },
++      sendAttachment: async (chatId, attachment) => { sentFiles.push({ chatId, filename: attachment.filename }); },
++    },
++    state: {
++      getDeliveryProgress: () => undefined,
++      setDeliveryProgress: async () => {},
++      deleteDeliveryProgress: async () => {},
++      setPromptContext: async (agentId, key, value) => contexts.set(key, value),
++      setMirrorCursor: async () => {},
++      retirePromptTurn: async () => {},
++      deletePromptContext: async () => {},
++      getApproval: () => undefined,
++    },
++  });
++  const entries = [
++    { id: "p", kind: "message", clientNonce: "telegram:1:42:7" },
++    { id: "s1", kind: "send-message", message: { type: "text", content: "Working..." } },
++    { id: "s2", kind: "send-message", message: { type: "attachment", url: "file:///workspace/missing.jpg", file_name: "missing.jpg" } },
++    { id: "s3", kind: "send-message", message: { type: "attachment", url: "file:///workspace/sticker.jpg", file_name: "sticker.jpg" } },
++    { id: "s4", kind: "send-message", message: { type: "text", content: "Sent the sticker." } },
++  ];
++  await bridge.deliverRecoveredPromptEntries(
++    { id: "agent-1", name: "Agent" },
++    entries[0],
++    { contextKey: "telegram:1:42:7", origin: "telegram", chatId: 42, replyToMessageId: 7, completionEntryId: "s4" },
++    {},
++    false,
++    entries,
++  );
++  assert.deepEqual(sentFiles, [{ chatId: 42, filename: "sticker.jpg" }]);
++  assert.deepEqual(sentText, [{ chatId: 42, text: "Sent the sticker." }]);
++});
+diff --git a/test/grok-client.test.js b/test/grok-client.test.js
+index 4f8d3ff..e0c3561 100644
+--- a/test/grok-client.test.js
++++ b/test/grok-client.test.js
+@@ -409,3 +409,25 @@ test("announces a pending approval once while continuing to wait", async () => {
+   assert.deepEqual(announced, ["approval-entry"]);
+   assert.equal(reply.text, "Done");
+ });
++
++test("falls back to a local box file when the gateway returns no attachment bytes", async () => {
++  const { mkdtemp, writeFile, symlink } = await import("node:fs/promises");
++  const { tmpdir } = await import("node:os");
++  const pathModule = await import("node:path");
++  const root = await mkdtemp(pathModule.join(tmpdir(), "bridge-att-"));
++  const outside = await mkdtemp(pathModule.join(tmpdir(), "bridge-out-"));
++  const file = pathModule.join(root, "sticker.jpg");
++  await writeFile(file, Buffer.from([9, 8, 7]));
++  await writeFile(pathModule.join(outside, "secret.txt"), "x");
++  await symlink(pathModule.join(outside, "secret.txt"), pathModule.join(root, "link.txt"));
++  const client = new GrokClient("http://127.0.0.1:4321", "gateway-token", {
++    fetchImpl: async () => ({ ok: true, json: async () => null }),
++    localAttachmentRoots: [root],
++  });
++  assert.deepEqual(await client.readAttachment("a1", file), new Uint8Array([9, 8, 7]));
++  assert.deepEqual(await client.readAttachment("a1", `file://${file}`), new Uint8Array([9, 8, 7]));
++  await assert.rejects(client.readAttachment("a1", pathModule.join(outside, "secret.txt")), /could not be read/);
++  await assert.rejects(client.readAttachment("a1", pathModule.join(root, "link.txt")), /could not be read/);
++  await assert.rejects(client.readAttachment("a1", pathModule.join(root, "missing.jpg")), /could not be read/);
++  await assert.rejects(client.readAttachment("a1", `${root}/../${pathModule.basename(outside)}/secret.txt`), /could not be read/);
++});
